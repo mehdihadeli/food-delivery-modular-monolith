@@ -1,3 +1,4 @@
+using System.Runtime.CompilerServices;
 using Squirrel.Abstractions.Web.Module;
 using Squirrel.Web.Module;
 using Microsoft.AspNetCore.Mvc.Controllers;
@@ -10,7 +11,10 @@ namespace FoodDelivery.Api;
 /// </summary>
 public class CustomServiceBasedControllerActivator : IControllerActivator
 {
-    private IServiceScope _serviceScope;
+    // ASP.NET Core caches the controller activator in its singleton controller factory, so one
+    // activator instance handles every request. Keep the scope per controller instance instead
+    // of in a shared field, otherwise a finishing request can dispose another request's scope.
+    private readonly ConditionalWeakTable<object, IServiceScope> _serviceScopes = new();
 
     public object Create(ControllerContext context)
     {
@@ -40,15 +44,34 @@ public class CustomServiceBasedControllerActivator : IControllerActivator
                 $"Appropriate composition root for module `{selectedModuleToRoute.GetType().Name}` not found!");
         }
 
-        _serviceScope = compositionRoot.ServiceProvider.CreateScope();
+        var serviceScope = compositionRoot.ServiceProvider.CreateScope();
 
-        Type serviceType = context.ActionDescriptor.ControllerTypeInfo.AsType();
+        try
+        {
+            Type serviceType = context.ActionDescriptor.ControllerTypeInfo.AsType();
 
-        return _serviceScope.ServiceProvider.GetRequiredService(serviceType);
+            var controller = serviceScope.ServiceProvider.GetRequiredService(serviceType);
+
+            _serviceScopes.Add(controller, serviceScope);
+
+            return controller;
+        }
+        catch
+        {
+            serviceScope.Dispose();
+            throw;
+        }
     }
 
     public void Release(ControllerContext context, object controller)
     {
-        _serviceScope.Dispose();
+        if (controller is null)
+            return;
+
+        if (_serviceScopes.TryGetValue(controller, out var serviceScope))
+        {
+            _serviceScopes.Remove(controller);
+            serviceScope.Dispose();
+        }
     }
 }
